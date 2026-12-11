@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Realtime Session Demo</title>
+<style>
+  :root { color-scheme: light dark; --bd: #8884; }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, "Segoe UI", sans-serif; max-width: 920px; margin: 24px auto; padding: 0 16px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { opacity: .7; font-size: 13px; margin-bottom: 16px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+  input, button { font: inherit; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--bd); }
+  button { cursor: pointer; }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  #sid { flex: 1; min-width: 280px; font-family: ui-monospace, Consolas, monospace; }
+  .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--bd); font-size: 13px; }
+  .state-idle { background: #8b8b8b22; }
+  .state-thinking { background: #f0ad4e33; }
+  .state-speaking { background: #2ecc7133; }
+  .state-interrupted { background: #e74c3c33; }
+  .state-ended { background: #33333333; }
+  .cols { display: grid; grid-template-columns: 1fr 320px; gap: 16px; }
+  @media (max-width: 760px) { .cols { grid-template-columns: 1fr; } }
+  pre#log { margin: 0; height: 340px; overflow: auto; padding: 10px; border: 1px solid var(--bd); border-radius: 8px; font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-all; }
+  .panel { border: 1px solid var(--bd); border-radius: 8px; padding: 12px; }
+  .panel h2 { font-size: 14px; margin: 0 0 8px; }
+  .muted { opacity: .6; }
+  .tx { color: #3b82f6; } .rx { color: #16a34a; } .err { color: #dc2626; }
+</style>
+</head>
+<body>
+<h1>实时会话 / 数字人状态 Demo</h1>
+<div class="sub">HTTP 控制面 + WebSocket 数据面：状态机、事件序号、心跳保活、断线 resume 补发。纯原生 JS，无构建、无 CDN。</div>
+
+<div class="row">
+  <input id="sid" placeholder="session_id（可先点「创建会话」）" />
+  <button id="btn-create">创建会话</button>
+  <button id="btn-connect">连接</button>
+  <button id="btn-disconnect" disabled>断开</button>
+</div>
+
+<div class="row">
+  <span class="muted">状态：</span><span id="state" class="badge state-idle">-</span>
+  <span class="muted" style="margin-left:12px">seq：</span><b id="seq">-</b>
+  <span class="muted" style="margin-left:12px">在线：</span><b id="online">0</b>
+  <span id="conn" class="muted" style="margin-left:12px">未连接</span>
+</div>
+
+<div class="row">
+  <span class="muted">模拟 worker 上报：</span>
+  <button data-state="thinking">thinking</button>
+  <button data-state="speaking">speaking</button>
+  <button data-state="idle">idle</button>
+  <button data-state="interrupted">interrupted</button>
+  <button id="btn-close-session">关闭会话(ended)</button>
+  <button id="btn-ping">ping</button>
+</div>
+
+<div class="cols">
+  <div class="panel">
+    <h2>事件日志</h2>
+    <pre id="log"></pre>
+  </div>
+  <div class="panel">
+    <h2>说明</h2>
+    <p class="muted" style="font-size:12px;line-height:1.7">
+      · 连接成功后先收到 <code>state.snapshot</code>，再自行发 <code>resume</code> 补齐历史事件。<br />
+      · 断网/刷新后自动重连：先连 WS，再按本地 last_seq 发 <code>resume</code> 补发遗漏事件。<br />
+      · <code>ping</code> 用于保活并展示 RTT；服务端每 5s 扫描，超过 30s 未活跃会 <code>4408</code> 断开。<br />
+      · 状态按钮走 <code>state.set</code>；也可以用 curl 走 HTTP 控制面，WS 端同样会收到广播。
+    </p>
+  </div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const logBox = $("log");
+  let ws = null;
+  let lastSeq = 0;          // 已见的最大事件序号（断线重连用）
+  let resumeFrom = null;    // 重连后要从哪补事件
+  let manualClose = false;
+  let retryTimer = null;
+  let retryDelay = 500;
+  let pingTimer = null;
+
+  function log(kind, text) {
+    const t = new Date().toLocaleTimeString();
+    const line = document.createElement("div");
+    line.className = kind;
+    line.textContent = `[${t}] ${text}`;
+    logBox.appendChild(line);
+    logBox.scrollTop = logBox.scrollHeight;
+  }
+
+  function setConnected(on) {
+    $("conn").textContent = on ? "已连接" : "未连接";
+    $("conn").style.color = on ? "#16a34a" : "";
+    $("btn-connect").disabled = on;
+    $("btn-disconnect").disabled = !on;
+  }
+
+  function setState(state, seq) {
+    const el = $("state");
+    el.textContent = state || "-";
+    el.className = "badge state-" + (state || "idle");
+    if (typeof seq === "number") { lastSeq = Math.max(lastSeq, seq); $("seq").textContent = lastSeq; }
+  }
+
+  async function api(path, options) {
+    const resp = await fetch(path, {
+      headers: { "Content-Type": "application/json" },
+      ...options,
+    });
+    const body = await resp.json();
+    if (!resp.ok || body.code !== 0) {
+      throw new Error(`HTTP ${resp.status}: ${body.message || "请求失败"}`);
+    }
+    return body.data;
+  }
+
+  async function createSession() {
+    try {
+      const data = await api("/api/v1/sessions", {
+        method: "POST",
+        body: JSON.stringify({ title: "demo " + new Date().toLocaleTimeString(), owner_id: "demo" }),
+      });
+      $("sid").value = data.session_id;
+      lastSeq = 0;
+      log("rx", "创建会话成功 " + data.session_id);
+      connect();
+    } catch (err) {
+      log("err", String(err));
+    }
+  }
+
+  function wsUrl() {
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    const cid = "demo-" + Math.random().toString(36).slice(2, 8);
+    return `${proto}://${location.host}/ws/${encodeURIComponent($("sid").value.trim())}?client_id=${cid}&token=`;
+  }
+
+  function connect() {
+    const sid = $("sid").value.trim();
+    if (!sid) { log("err", "请先填写 session_id 或创建会话"); return; }
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+    manualClose = false;
+    clearTimeout(retryTimer);
+    log("muted", "连接 " + sid);
+    ws = new WebSocket(wsUrl());
+
+    ws.onopen = () => {
+      retryDelay = 500;
+      setConnected(true);
+      log("muted", "WS 已打开，等待 state.snapshot");
+      clearInterval(pingTimer);
+      pingTimer = setInterval(() => {
+        if (ws && ws.readyState === WebSocket.OPEN) send("ping", { ts: Date.now() });
+      }, 10000);
+    };
+
+    ws.onmessage = (event) => {
+      let msg;
+      try { msg = JSON.parse(event.data); } catch { log("err", "非 JSON 消息: " + event.data); return; }
+      const type = msg.type;
+      if (type === "state.snapshot") {
+        const snapState = msg.data.state;
+        const serverSeq = msg.seq || 0;
+        setState(snapState, serverSeq);
+        log("rx", `state.snapshot state=${snapState} seq=${serverSeq}`);
+        // 断线重连：快照之后立即按本地 last_seq 补发遗漏事件
+        if (resumeFrom !== null && resumeFrom < serverSeq) {
+          log("muted", `resume after_seq=${resumeFrom}`);
+          send("resume", { after_seq: resumeFrom });
+        } else {
+          lastSeq = serverSeq;
+          $("seq").textContent = lastSeq;
+        }
+        resumeFrom = null;
+        return;
+      }
+      if (type === "event.replay") {
+        const data = msg.data || {};
+        log("rx", `event.replay seq=${msg.seq} type=${data.type} state=${(data.payload || {}).state || "-"}`);
+        if (typeof msg.seq === "number") { lastSeq = Math.max(lastSeq, msg.seq); $("seq").textContent = lastSeq; }
+        if (data.type === "state.changed" || data.type === "session.ended") {
+          setState((data.payload || {}).state, msg.seq);
+        }
+        return;
+      }
+      if (type === "resume.done") {
+        log("rx", `resume.done replayed=${msg.data.replayed} last_seq=${msg.data.last_seq}`);
+        lastSeq = Math.max(lastSeq, msg.data.last_seq || 0);
+        $("seq").textContent = lastSeq;
+        return;
+      }
+      if (type === "presence") {
+        $("online").textContent = msg.data.online;
+        log("rx", `presence online=${msg.data.online}`);
+        return;
+      }
+      if (type === "pong") {
+        const rtt = Date.now() - msg.data.ts;
+        log("rx", `pong server_ts=${msg.data.server_ts} rtt=${rtt}ms`);
+        return;
+      }
+      if (type === "error") {
+        log("err", `error code=${msg.data.code} message=${msg.data.message}`);
+        return;
+      }
+      if (type === "state.changed" || type === "session.ended") {
+        setState((msg.data || {}).state, msg.seq);
+        log("rx", `${type} state=${(msg.data || {}).state} from=${(msg.data || {}).from} seq=${msg.seq}`);
+        return;
+      }
+      log("rx", JSON.stringify(msg));
+    };
+
+    ws.onclose = (event) => {
+      setConnected(false);
+      clearInterval(pingTimer);
+      log("muted", `WS 关闭 code=${event.code} reason=${event.reason || "-"}`);
+      if (event.code === 4404) { log("err", "会话不存在"); return; }
+      if (manualClose) return;
+      resumeFrom = lastSeq;  // 记住断点，重连后补
+      retryTimer = setTimeout(() => {
+        log("muted", `自动重连（${retryDelay}ms 后）…`);
+        connect();
+      }, retryDelay);
+      retryDelay = Math.min(retryDelay * 2, 5000);
+    };
+
+    ws.onerror = () => log("err", "WS 出错（详见控制台 / 连接状态）");
+  }
+
+  function disconnect() {
+    manualClose = true;
+    clearTimeout(retryTimer);
+    if (ws) ws.close(1000, "manual");
+    setConnected(false);
+  }
+
+  function send(type, data) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) { log("err", "未连接，无法发送 " + type); return; }
+    const msg = { v: 1, type, ts: Date.now(), data: data || {} };
+    ws.send(JSON.stringify(msg));
+    log("tx", `→ ${type} ${JSON.stringify(data || {})}`);
+  }
+
+  document.querySelectorAll("button[data-state]").forEach((btn) => {
+    btn.addEventListener("click", () => send("state.set", { state: btn.dataset.state, reason: "demo 按钮" }));
+  });
+
+  $("btn-create").addEventListener("click", createSession);
+  $("btn-connect").addEventListener("click", connect);
+  $("btn-disconnect").addEventListener("click", disconnect);
+  $("btn-ping").addEventListener("click", () => send("ping", { ts: Date.now() }));
+  $("btn-close-session").addEventListener("click", async () => {
+    const sid = $("sid").value.trim();
+    if (!sid) return;
+    try {
+      const data = await api(`/api/v1/sessions/${encodeURIComponent(sid)}/close`, {
+        method: "POST", body: "{}",
+      });
+      log("rx", "HTTP close 成功 state=" + data.state);
+    } catch (err) { log("err", String(err)); }
+  });
+
+  $("sid").addEventListener("keydown", (e) => { if (e.key === "Enter") connect(); });
+  log("muted", "提示：先创建会话，再用状态按钮观察跨端广播。");
+})();
+</script>
+</body>
+</html>
